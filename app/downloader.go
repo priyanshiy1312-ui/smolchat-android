@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -167,6 +169,31 @@ func (d *Downloader) AnyActive() bool {
 		}
 	}
 	return false
+}
+
+// CleanupOrphans removes files for models no longer in the catalog.
+// Active downloads are skipped.
+func (d *Downloader) CleanupOrphans() (int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	var cleaned int64
+	var errs []error
+
+	for _, orphan := range d.models.OrphanedModels() {
+		if job, ok := d.jobs[orphan.ID]; ok && job.prog.Active() {
+			continue
+		}
+
+		if err := d.models.cleanupOrphan(orphan.ID); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", orphan.ID, err))
+			continue
+		}
+
+		cleaned += orphan.Bytes
+	}
+
+	return cleaned, errors.Join(errs...)
 }
 
 // Start begins (or resumes) downloading spec in the background.
@@ -328,24 +355,57 @@ func (d *Downloader) download(ctx context.Context, j *dlJob, spec ModelSpec) err
 // caught before any bytes are downloaded.
 func (d *Downloader) VerifyRemote(ctx context.Context, spec ModelSpec) error {
 	var lastErr error
+	retryDelay := time.Second
+
 	for attempt := 0; attempt <= d.Retries; attempt++ {
 		if attempt > 0 {
 			select {
-			case <-time.After(time.Duration(1<<(attempt-1)) * time.Second):
+			case <-time.After(retryDelay):
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
+
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.TreeURL(spec), nil)
 		if err != nil {
 			return err
 		}
+
 		resp, err := d.client.Do(req)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			lastErr = err
+			retryDelay = time.Duration(1<<attempt) * time.Second
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			status := resp.StatusCode
+			retryAfter := resp.Header.Get("Retry-After")
+			resp.Body.Close()
+
+			if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound {
+				return fmt.Errorf("Hugging Face repository %s is unavailable (HTTP %d)", spec.Repo, status)
+			}
+
+			lastErr = fmt.Errorf("Hugging Face repository %s returned HTTP %d", spec.Repo, status)
+			retryDelay = time.Duration(1<<attempt) * time.Second
+
+			if status == http.StatusTooManyRequests && retryAfter != "" {
+				if seconds, err := strconv.Atoi(retryAfter); err == nil && seconds >= 0 {
+					retryDelay = time.Duration(seconds) * time.Second
+				} else if when, err := http.ParseTime(retryAfter); err == nil {
+					retryDelay = time.Until(when)
+					if retryDelay < 0 {
+						retryDelay = 0
+					}
+				}
+			}
+			if status == http.StatusTooManyRequests && retryDelay > 60*time.Second {
+				retryDelay = 60 * time.Second
+			}
 			continue
 		}
 		var tree []struct {
@@ -355,15 +415,16 @@ func (d *Downloader) VerifyRemote(ctx context.Context, spec ModelSpec) error {
 				OID string `json:"oid"`
 			} `json:"lfs"`
 		}
+
 		err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&tree)
 		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("Hugging Face repository %s is unavailable (HTTP %d)", spec.Repo, resp.StatusCode)
-		}
+
 		if err != nil {
 			lastErr = err
+			retryDelay = time.Duration(1<<attempt) * time.Second
 			continue
 		}
+
 		for _, f := range spec.Files {
 			found := false
 			for _, t := range tree {
@@ -379,8 +440,10 @@ func (d *Downloader) VerifyRemote(ctx context.Context, spec ModelSpec) error {
 				return fmt.Errorf("%s was not found in %s", f.Name, spec.Repo)
 			}
 		}
+
 		return nil
 	}
+
 	return fmt.Errorf("couldn't reach Hugging Face, tap to retry: %w", lastErr)
 }
 
@@ -438,6 +501,43 @@ func hashExisting(part string) (hash.Hash, int64, error) {
 	return h, n, err
 }
 
+// ParseContentRange parses a Content-Range header of the form:
+// "bytes <start>-<end>/<total>" or "bytes <start>-<end>/*".
+// If total is "*", total is returned as -1.
+func ParseContentRange(h string) (start, end, total int64, ok bool) {
+	h = strings.TrimSpace(h)
+	if !strings.HasPrefix(strings.ToLower(h), "bytes ") {
+		return 0, 0, 0, false
+	}
+	spec := strings.TrimSpace(h[len("bytes "):])
+	rangePart, totalPart, ok := strings.Cut(spec, "/")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	startStr, endStr, ok := strings.Cut(rangePart, "-")
+	if !ok {
+		return 0, 0, 0, false
+	}
+	var err error
+	start, err = strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
+	if err != nil || start < 0 {
+		return 0, 0, 0, false
+	}
+	end, err = strconv.ParseInt(strings.TrimSpace(endStr), 10, 64)
+	if err != nil || end < start {
+		return 0, 0, 0, false
+	}
+	totalPart = strings.TrimSpace(totalPart)
+	if totalPart == "*" {
+		return start, end, -1, true
+	}
+	total, err = strconv.ParseInt(totalPart, 10, 64)
+	if err != nil || total <= 0 || end >= total {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
+}
+
 func (d *Downloader) fetch(ctx context.Context, j *dlJob, url, part string, have, size int64, h hash.Hash, progress func(int64)) error {
 	if size > 0 && have == size {
 		return nil
@@ -464,8 +564,18 @@ func (d *Downloader) fetch(ctx context.Context, j *dlJob, url, part string, have
 	flags := os.O_CREATE | os.O_WRONLY
 	switch {
 	case resp.StatusCode == http.StatusPartialContent && have > 0:
+		cr := resp.Header.Get("Content-Range")
+		start, _, total, ok := ParseContentRange(cr)
+		if !ok || start != have || (size > 0 && total != size) {
+			os.Remove(part)
+			return fmt.Errorf("server returned bad Content-Range %q; restarting", cr)
+		}
 		flags |= os.O_APPEND
 	case resp.StatusCode == http.StatusOK:
+		if size > 0 && resp.ContentLength >= 0 && resp.ContentLength != size {
+			os.Remove(part)
+			return fmt.Errorf("wrong Content-Length (%d, expected %d)", resp.ContentLength, size)
+		}
 		flags |= os.O_TRUNC // server ignored Range: start over
 		h.Reset()
 		have = 0

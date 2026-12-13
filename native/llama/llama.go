@@ -7,7 +7,8 @@ package llama
 #cgo android,arm64 LDFLAGS: -L${SRCDIR}/../lib/android-arm64 -lllama -lggml -lggml-cpu -lggml-base -lc++_static -lc++abi -lm -ldl -llog
 #cgo darwin,arm64 LDFLAGS: -L${SRCDIR}/../lib/darwin-arm64 -lllama -lggml -lggml-cpu -lggml-base -lc++
 #cgo darwin,amd64 LDFLAGS: -L${SRCDIR}/../lib/darwin-amd64 -lllama -lggml -lggml-cpu -lggml-base -lc++
-#cgo linux,!android LDFLAGS: -L${SRCDIR}/../lib/linux-${GOARCH} -lllama -lggml -lggml-cpu -lggml-base -lstdc++ -lm -lpthread
+#cgo linux,!android,amd64 LDFLAGS: -L${SRCDIR}/../lib/linux-amd64 -lllama -lggml -lggml-cpu -lggml-base -lstdc++ -lm -lpthread
+#cgo linux,!android,arm64 LDFLAGS: -L${SRCDIR}/../lib/linux-arm64 -lllama -lggml -lggml-cpu -lggml-base -lstdc++ -lm -lpthread
 #include <stdlib.h>
 #include "bridge.h"
 
@@ -27,7 +28,7 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/smolworks/smolchat-android/app"
+	"github.com/smollabs/smolchat-android/app"
 )
 
 var initOnce sync.Once
@@ -336,9 +337,12 @@ func (e *Engine) run(ctx context.Context, s *C.smol_ctx, tokens []C.int32_t, opt
 		if C.smol_is_eog(s, tok) {
 			return finish("eos", nil)
 		}
-		n := C.smol_token_piece(s, tok, (*C.char)(unsafe.Pointer(&piece[0])), C.int(len(piece)))
-		if n > 0 {
-			pending = append(pending, piece[:n]...)
+		var text []byte
+		text, piece = readPiece(piece, func(p []byte) int {
+			return int(C.smol_token_piece(s, tok, (*C.char)(unsafe.Pointer(&p[0])), C.int(len(p))))
+		})
+		if len(text) > 0 {
+			pending = append(pending, text...)
 			if text := validPrefix(&pending); text != "" {
 				select {
 				case out <- app.Token{Text: text}:

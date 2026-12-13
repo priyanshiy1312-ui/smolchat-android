@@ -34,14 +34,15 @@ type App struct {
 
 	invalidate func()
 
-	mu       sync.Mutex
-	device   DeviceInfo
-	convs    []Conversation
-	search   string
-	chat     chatState
-	notices  []Notice
-	noticeID int
-	online   int // -1 unknown, 0 offline, 1 online
+	mu            sync.Mutex
+	device        DeviceInfo
+	convs         []Conversation
+	search        string
+	searchVersion uint64
+	chat          chatState
+	notices       []Notice
+	noticeID      int
+	online        int // -1 unknown, 0 offline, 1 online
 
 	themeChecked time.Time
 }
@@ -64,10 +65,17 @@ func New(o Options) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	if f, err := os.OpenFile(filepath.Join(paths.Logs, "smolchat.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
-		log.SetOutput(f)
+	logPath := filepath.Join(paths.Logs, "smolchat.log")
+	logWriter, err := newRotatingLogWriter(logPath)
+	if err != nil {
+		log.SetOutput(os.Stderr)
+		log.Printf("initialize log writer: %v", err)
+	} else {
+		log.SetOutput(logWriter)
 	}
+
 	a := &App{Paths: paths, invalidate: o.Invalidate, online: -1}
+
 	if a.Settings, err = OpenSettings(paths.Settings); err != nil {
 		log.Printf("settings: %v", err)
 	}
@@ -211,22 +219,54 @@ func (a *App) Conversations() ([]Conversation, string) {
 func (a *App) SetSearch(q string) {
 	a.mu.Lock()
 	a.search = q
+	a.searchVersion++
+	version := a.searchVersion
 	a.mu.Unlock()
-	a.refreshConversations()
+
+	go func() {
+		time.Sleep(250 * time.Millisecond)
+
+		a.mu.Lock()
+		if version != a.searchVersion {
+			a.mu.Unlock()
+			return
+		}
+		a.mu.Unlock()
+
+		a.loadConversations(q, version)
+	}()
 }
 
 func (a *App) refreshConversations() {
 	a.mu.Lock()
 	q := a.search
+	a.searchVersion++
+	version := a.searchVersion
 	a.mu.Unlock()
+
+	go a.loadConversations(q, version)
+}
+
+func (a *App) loadConversations(q string, version uint64) {
 	cs, err := a.Store.SearchConversations(q)
 	if err != nil {
-		a.report(err)
+		a.mu.Lock()
+		current := version == a.searchVersion
+		a.mu.Unlock()
+		if current {
+			a.report(err)
+		}
 		return
 	}
+
 	a.mu.Lock()
+	if version != a.searchVersion {
+		a.mu.Unlock()
+		return
+	}
 	a.convs = cs
 	a.mu.Unlock()
+
 	a.invalidate()
 }
 
@@ -272,6 +312,22 @@ func (a *App) StartDownload(id string) {
 	if err := a.Downloads.Start(spec); err != nil {
 		a.report(err)
 	}
+}
+
+// CleanupOrphanedModels removes files belonging to models no longer in the catalog.
+func (a *App) CleanupOrphanedModels() {
+	go func() {
+		cleaned, err := a.Downloads.CleanupOrphans()
+		if err != nil {
+			a.report(err)
+		}
+		a.RefreshDevice()
+		a.invalidate()
+
+		if cleaned > 0 {
+			a.Notify("Cleaned up "+HumanBytes(cleaned)+" of old model files", false)
+		}
+	}()
 }
 
 // DeleteModel unloads (if resident) and deletes id's files.
